@@ -41,6 +41,15 @@ class FakeCameraManager:
         self.alert_callback = None
         self.stopped = False
 
+    def add_camera(self, source, name="Camera"):
+        new_id = max(self.cameras) + 1
+        self.cameras[new_id] = SimpleNamespace(
+            id=new_id, name=name, source=source, is_active=True,
+            status="connecting", last_error=None, roi=[], frames_processed=0,
+            inference_ms=None, processing_fps=0.0, last_frame_at=None,
+        )
+        return new_id
+
     def set_camera_roi(self, camera_id, points):
         if camera_id not in self.cameras:
             return False
@@ -290,6 +299,38 @@ class APIFeatureTests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
         self.assertIn("Supported image formats", response.json()["detail"])
         self.assertEqual(self.api.detector.calls, [])
+
+    def test_phone_ip_camera_validation_masking_and_probe(self):
+        invalid_sources = ("", "   ", "ftp://192.168.1.2/video", "http://192.168.1.2:99999/video",
+                           "http://192.168.1.2/my video", "rtsp://")
+        for source in invalid_sources:
+            with self.subTest(source=source):
+                self.assertEqual(self.client.post("/cameras/test", json={"source": source}).status_code, 422)
+                self.assertEqual(self.client.post("/cameras", json={"name": "Bad", "source": source}).status_code, 422)
+
+        phone_url = "http://admin:secretpass@192.168.1.42:8080/video"
+        with patch.object(self.api, "probe_camera_source", return_value={
+            "status": "ok", "reachable": True, "width": 1280, "height": 720,
+            "source": "http://admin:***@192.168.1.42:8080/video",
+        }) as probe_mock:
+            ok_response = self.client.post("/cameras/test", json={"source": phone_url})
+        self.assertEqual(ok_response.status_code, 200)
+        self.assertEqual((ok_response.json()["width"], ok_response.json()["height"]), (1280, 720))
+        probe_mock.assert_called_once_with(phone_url)
+
+        with patch.object(self.api, "probe_camera_source", side_effect=RuntimeError("Could not open stream.")):
+            fail_response = self.client.post("/cameras/test", json={"source": "http://192.168.1.42:8080/video"})
+        self.assertEqual(fail_response.status_code, 502)
+        self.assertIn("Could not open stream", fail_response.json()["detail"])
+
+        created = self.client.post("/cameras", json={"name": "Phone", "source": phone_url})
+        self.assertEqual(created.status_code, 200)
+        self.assertEqual(created.json()["source"], "http://admin:***@192.168.1.42:8080/video")
+        new_id = created.json()["id"]
+        cameras = {cam["id"]: cam for cam in self.client.get("/cameras").json()["cameras"]}
+        self.assertEqual(cameras[new_id]["source"], "http://admin:***@192.168.1.42:8080/video")
+        self.assertNotIn("secretpass", str(cameras[new_id]))
+        self.api.camera_manager.cameras.pop(new_id, None)
 
 
 if __name__ == "__main__":

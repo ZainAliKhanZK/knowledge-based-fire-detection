@@ -13,15 +13,49 @@ export interface Alert {
   snapshot?: string;
   camera_id?: number | null;
   camera_name?: string | null;
+  alert_level?: string | null;
+  zone?: string | null;
+  rules_fired?: string[];
+  reason?: string | null;
+  user_reply?: string | null;
 }
 
 interface AlertPanelProps {
   alerts: Alert[];
   error: boolean;
   liveAlert?: Alert | null;
+  onReply?: (eventId: number, reply: "confirm" | "false_alarm") => void;
 }
 
-const AlertPanel = ({ alerts, error, liveAlert }: AlertPanelProps) => {
+const ALERT_STYLES: Record<string, { card: string; dot: string; badge: string }> = {
+  critical: {
+    card: "bg-red-600/15 border-red-500/40",
+    dot: "bg-red-500 animate-ping",
+    badge: "bg-red-500/20 text-red-300 border-red-500/40",
+  },
+  danger: {
+    card: "bg-orange-500/12 border-orange-500/30",
+    dot: "bg-orange-500 animate-pulse",
+    badge: "bg-orange-500/20 text-orange-300 border-orange-500/40",
+  },
+  warning: {
+    card: "bg-amber-500/10 border-amber-500/25",
+    dot: "bg-amber-400",
+    badge: "bg-amber-500/20 text-amber-300 border-amber-500/30",
+  },
+  normal: {
+    card: "bg-emerald-500/10 border-emerald-500/25",
+    dot: "bg-emerald-400",
+    badge: "bg-emerald-500/20 text-emerald-300 border-emerald-500/30",
+  },
+};
+
+const ZONE_LABELS: Record<string, string> = {
+  stove_zone: "Stove Zone (expected)",
+  unexpected_zone: "Outside Stove Zone",
+};
+
+const AlertPanel = ({ alerts, error, liveAlert, onReply }: AlertPanelProps) => {
   const { t } = useLanguage();
   const [isSoundEnabled, setIsSoundEnabled] = useState(false);
   const [selectedSnapshot, setSelectedSnapshot] = useState<string | null>(null);
@@ -62,8 +96,9 @@ const AlertPanel = ({ alerts, error, liveAlert }: AlertPanelProps) => {
       const oldest = heardAlertIds.current.values().next().value;
       if (oldest !== undefined) heardAlertIds.current.delete(oldest);
     }
-    // Loading historical alerts or changing sound settings must not replay an alarm.
-    if (!isSoundEnabled) return;
+    // Only sound siren for Danger and Critical (report FR8 / Table 5.3).
+    const level = (latest.alert_level || (latest.type === "fire" ? "danger" : "warning")).toLowerCase();
+    if (!isSoundEnabled || !["danger", "critical"].includes(level)) return;
     const play = async () => {
       const context = audioContext.current ?? new AudioContext();
       audioContext.current = context;
@@ -104,6 +139,20 @@ const AlertPanel = ({ alerts, error, liveAlert }: AlertPanelProps) => {
     } catch (e) {
       setIsSoundEnabled(!nextVal);
       console.error("Failed to save sound settings on backend", e);
+    }
+  };
+
+  const handleReply = async (event: React.MouseEvent, alertId: number, reply: "confirm" | "false_alarm") => {
+    event.stopPropagation();
+    try {
+      const response = await fetch(`${API_URL}/events/${alertId}/reply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reply }),
+      });
+      if (response.ok) onReply?.(alertId, reply);
+    } catch (err) {
+      console.error("Failed to save event reply", err);
     }
   };
 
@@ -181,45 +230,70 @@ const AlertPanel = ({ alerts, error, liveAlert }: AlertPanelProps) => {
             {t.common.systemNormal}
           </div>
         ) : (
-          alerts.map((alert, idx) => (
+          alerts.map((alert, idx) => {
+            const level = (alert.alert_level || (alert.type === "fire" ? "danger" : "warning")).toLowerCase();
+            const style = ALERT_STYLES[level] || ALERT_STYLES.warning;
+            return (
             <div
-              key={idx}
-              className={`group flex items-start gap-4 p-3 rounded-xl border ${
-                alert.type === "fire"
-                  ? "bg-red-500/10 border-red-500/20"
-                  : "bg-orange-500/10 border-orange-500/20"
-              } transition-all hover:bg-white/5 animate-in slide-in-from-right-2 cursor-pointer`}
+              key={alert.id ?? idx}
+              className={`group flex items-start gap-3 p-3 rounded-xl border ${style.card} transition-all hover:bg-white/5 animate-in slide-in-from-right-2 cursor-pointer`}
               onClick={() => alert.snapshot && setSelectedSnapshot(alert.snapshot)}
             >
-              <div
-                className={`w-2 h-2 mt-2 rounded-full ${
-                  alert.type === "fire" ? "bg-red-500" : "bg-orange-500"
-                } animate-pulse`}
-              />
-              <div className="flex-1">
-                <div className="flex justify-between items-start">
-                  <h4 className="text-sm font-semibold text-white capitalize">
-                    {alert.type === "fire" ? t.alerts.fireDetected : alert.type === "smoke" ? t.alerts.smokeDetected : `${alert.type} ${t.alerts.event}`}
-                  </h4>
-                  <span className="text-xs text-gray-500 font-mono">
+              <div className={`w-2 h-2 mt-2 shrink-0 rounded-full ${style.dot}`} />
+              <div className="flex-1 min-w-0">
+                <div className="flex flex-wrap justify-between items-start gap-1">
+                  <div className="flex items-center gap-2">
+                    <span className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border ${style.badge}`}>
+                      {level}
+                    </span>
+                    <h4 className="text-xs font-semibold text-white">
+                      {alert.zone ? ZONE_LABELS[alert.zone] || alert.zone : (alert.type === "fire" ? t.alerts.fireDetected : t.alerts.smokeDetected)}
+                    </h4>
+                  </div>
+                  <span className="text-[10px] text-gray-500 font-mono">
                     {alert.timestamp}
                   </span>
                 </div>
-                <div className="flex items-center justify-between mt-1">
-                  <p className="text-xs text-white/60">
-                    {t.alerts.confidence}: %{(alert.confidence * 100).toFixed(1)}
+                {alert.reason && (
+                  <p className="text-xs text-white/85 mt-1.5 leading-snug">{alert.reason}</p>
+                )}
+                {alert.rules_fired && alert.rules_fired.length > 0 && (
+                  <div className="flex flex-wrap gap-1 mt-1.5">
+                    {alert.rules_fired.map((ruleId) => (
+                      <span key={ruleId} className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-black/40 text-gray-300">
+                        {ruleId}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-2 mt-2">
+                  <p className="text-[11px] text-white/60">
+                    {t.alerts.confidence}: {(alert.confidence * 100).toFixed(1)}%
+                    {alert.camera_name ? ` · ${alert.camera_name}` : ""}
                   </p>
-                  {alert.camera_name && <span className="text-[10px] text-gray-400">{alert.camera_name}</span>}
-                  {alert.snapshot && (
-                    <span className="text-[10px] text-blue-400 opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-1">
-                      <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
-                      {t.history.viewSnapshot}
-                    </span>
+                  {alert.id != null && (
+                    <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                      {alert.user_reply ? (
+                        <span className={`text-[10px] px-1.5 py-0.5 rounded ${alert.user_reply === "confirm" ? "bg-emerald-500/20 text-emerald-300" : "bg-gray-600/40 text-gray-300"}`}>
+                          {alert.user_reply === "confirm" ? "Confirmed" : "False alarm"}
+                        </span>
+                      ) : (
+                        <>
+                          <button type="button" onClick={(e) => void handleReply(e, alert.id!, "confirm")} className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300">
+                            Confirm
+                          </button>
+                          <button type="button" onClick={(e) => void handleReply(e, alert.id!, "false_alarm")} className="text-[10px] px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-gray-300">
+                            False alarm
+                          </button>
+                        </>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>
             </div>
-          ))
+            );
+          })
         )}
       </div>
     </div>

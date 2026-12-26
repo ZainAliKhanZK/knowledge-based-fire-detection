@@ -1,9 +1,10 @@
 export const en = {
   header: {
     title: "FIRE GUARD AI",
-    subtitle: "Advanced Fire Detection & Early Warning System",
+    subtitle: "Knowledge-Based Fire Detection System (Camera + Rule Engine)",
     settings: "Settings",
     history: "History",
+    krrRules: "KRR Rules",
     systemActive: "System Active",
   },
   camera: {
@@ -16,6 +17,19 @@ export const en = {
     cameraName: "Camera Name",
     cameraSource: "Camera Source (0, 1 or RTSP URL)",
     adding: "Adding...",
+    sourceTypePhone: "Phone IP Camera",
+    sourceTypeWebcam: "Webcam / USB",
+    sourceTypeCustom: "RTSP / URL",
+    phonePreset: "Phone App Preset",
+    phoneIp: "Phone IP Address",
+    port: "Port",
+    streamPath: "Stream Path",
+    username: "Username (optional)",
+    password: "Password (optional)",
+    streamPreview: "Stream URL",
+    testConnection: "Test Connection",
+    testing: "Testing...",
+    phoneTip: "Keep your phone and PC on the same Wi-Fi, start the server in your IP camera app (e.g. IP Webcam or DroidCam), and enter the IP shown on your phone.",
   },
   alerts: {
     title: "System Notifications",

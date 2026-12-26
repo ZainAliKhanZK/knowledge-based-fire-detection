@@ -26,6 +26,7 @@ yarn-error.log*
 *.db-shm
 backend/fire_guard.db
 backend/snapshots/
+backend/krr_events.csv
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm

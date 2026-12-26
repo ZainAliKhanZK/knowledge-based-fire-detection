@@ -13,6 +13,8 @@ interface ModelInfo {
   classes: string[];
   smoke_supported: boolean;
   model_name: string;
+  person_model_name?: string | null;
+  person_detection_supported?: boolean;
 }
 
 const defaults = {
@@ -217,7 +219,7 @@ const SettingsModal = ({ isOpen, onClose }: SettingsModalProps) => {
           {activeTab === "ai" && (
             <div className="space-y-5">
               <div className="rounded-xl bg-white/5 border border-white/10 p-3 text-xs text-gray-300 space-y-2">
-                {model ? <><p>Model: <span className="font-mono text-white">{model.model_name}</span></p><p>Available classes: {model.classes.join(", ") || "None"}</p>{!model.smoke_supported && <p className="text-amber-300">This model does not detect smoke. A smoke threshold only takes effect when a smoke-capable model is loaded.</p>}</> : <p>{modelError || "Loading model capabilities…"}</p>}
+                {model ? <><p>Fire model: <span className="font-mono text-white">{model.model_name}</span></p><p>Person model: <span className="font-mono text-white">{model.person_model_name || "Not loaded"}</span>{model.person_detection_supported ? " (COCO class: person)" : ""}</p><p>Reasoning mode: <span className="text-amber-300">Camera-only KRR rule engine (knowledge_base.json)</span></p><p>Available fire/smoke classes: {model.classes.join(", ") || "None"}</p>{!model.smoke_supported && <p className="text-amber-300">The bundled fire model detects fire only. Use the KRR Rule Simulator to demonstrate Rule 3 (Critical with smoke), or load a smoke-capable model via FIRE_MODEL_PATH.</p>}</> : <p>{modelError || "Loading model capabilities…"}</p>}
               </div>
               <label className="flex items-center gap-3 text-white text-sm"><input type="checkbox" name="alarm_sound_enabled" checked={settings.alarm_sound_enabled === "true"} onChange={handleChange} className="accent-amber-500" />Enable siren sound alarm</label>
               <div className="space-y-2">

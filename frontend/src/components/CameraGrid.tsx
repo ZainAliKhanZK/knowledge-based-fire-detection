@@ -5,6 +5,24 @@ import { useLanguage } from "../context/LanguageContext";
 import { API_URL } from "../config";
 
 type Point = [number, number];
+type SourceMode = "phone" | "webcam" | "custom";
+type PhonePresetId = "ip_webcam" | "droidcam" | "rtsp" | "custom";
+type StreamProtocol = "http" | "https" | "rtsp" | "rtsps";
+
+interface PhonePreset {
+  id: PhonePresetId;
+  label: string;
+  protocol: StreamProtocol;
+  port: string;
+  path: string;
+}
+
+const PHONE_PRESETS: PhonePreset[] = [
+  { id: "ip_webcam", label: "IP Webcam (Android)", protocol: "http", port: "8080", path: "/video" },
+  { id: "droidcam", label: "DroidCam", protocol: "http", port: "4747", path: "/video" },
+  { id: "rtsp", label: "RTSP Camera", protocol: "rtsp", port: "8554", path: "/live" },
+  { id: "custom", label: "Custom", protocol: "http", port: "8080", path: "/video" },
+];
 
 interface Camera {
   id: number;
@@ -12,12 +30,82 @@ interface Camera {
   source: string;
   is_active: boolean;
   status: "connected" | "disconnected" | "connecting";
+  last_error?: string | null;
   roi?: Point[];
+  krr?: {
+    level: string;
+    zone: string;
+    core_rule: string | null;
+    reason: string;
+    rules_fired: string[];
+    facts?: Record<string, string>;
+  } | null;
   metrics?: {
     frames_processed: number;
     inference_ms: number | null;
     last_frame_at: string | null;
     processing_fps: number;
+  };
+}
+
+interface BuildUrlResult {
+  url: string;
+  preview: string;
+  error: string;
+}
+
+function buildPhoneUrl(options: {
+  protocol: StreamProtocol;
+  ip: string;
+  port: string;
+  path: string;
+  username: string;
+  password: string;
+}): BuildUrlResult {
+  const rawHost = options.ip.trim();
+  if (!rawHost) return { url: "", preview: "", error: "" };
+  if (rawHost.includes("://")) {
+    try {
+      const parsed = new URL(rawHost);
+      if (!["http:", "https:", "rtsp:", "rtsps:"].includes(parsed.protocol)) {
+        return { url: "", preview: "", error: "Use http://, https://, rtsp://, or rtsps://." };
+      }
+      const previewUrl = new URL(parsed.toString());
+      if (previewUrl.password) previewUrl.password = "***";
+      return { url: parsed.toString(), preview: previewUrl.toString(), error: "" };
+    } catch {
+      return { url: "", preview: "", error: "Enter a valid phone IP address or stream URL." };
+    }
+  }
+  if (/\s/.test(rawHost)) {
+    return { url: "", preview: "", error: "IP address cannot contain spaces." };
+  }
+  const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+  const port = options.port.trim();
+  if (port) {
+    const portNum = Number(port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return { url: "", preview: "", error: "Port must be between 1 and 65535." };
+    }
+  }
+  const trimmedPath = options.path.trim();
+  const normalizedPath = trimmedPath ? (trimmedPath.startsWith("/") ? trimmedPath : `/${trimmedPath}`) : "";
+  const hostPart = port ? `${host}:${port}` : host;
+
+  const username = options.username.trim();
+  const password = options.password;
+  let auth = "";
+  let previewAuth = "";
+  if (username || password) {
+    const encodedUser = encodeURIComponent(username);
+    auth = password ? `${encodedUser}:${encodeURIComponent(password)}@` : `${encodedUser}@`;
+    previewAuth = password ? `${encodedUser}:***@` : `${encodedUser}@`;
+  }
+
+  return {
+    url: `${options.protocol}://${auth}${hostPart}${normalizedPath}`,
+    preview: `${options.protocol}://${previewAuth}${hostPart}${normalizedPath}`,
+    error: "",
   };
 }
 
@@ -123,9 +211,9 @@ function RoiEditor({ camera, onClose, onSaved }: { camera: Camera; onClose: () =
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm p-4 flex items-center justify-center">
       <div role="dialog" aria-modal="true" aria-labelledby="roi-title" className="bg-[#0a0a0a] border border-white/10 rounded-2xl w-full max-w-3xl max-h-[90vh] overflow-y-auto">
-        <div className="flex justify-between items-center p-5 border-b border-white/10"><h2 id="roi-title" className="font-bold text-white">Detection region · {camera.name}</h2><button type="button" onClick={onClose} aria-label="Close detection region editor" className="text-gray-400 hover:text-white p-2" disabled={saving}>✕</button></div>
+        <div className="flex justify-between items-center p-5 border-b border-white/10"><h2 id="roi-title" className="font-bold text-white">Stove Zone (Expected Flame) · {camera.name}</h2><button type="button" onClick={onClose} aria-label="Close stove zone editor" className="text-gray-400 hover:text-white p-2" disabled={saving}>✕</button></div>
         <div className="p-5 space-y-4">
-          <p className="text-sm text-gray-400">Click the preview to draw the region corners in order. Detections are accepted when their center is inside the polygon. Black margins are excluded. Clear the region to use the full frame.</p>
+          <p className="text-sm text-gray-400">Draw the polygon around the stove. Fire inside this zone is classified as <strong className="text-emerald-300">expected_flame</strong> (Rule 1: Normal when a person is near and not growing). Fire anywhere outside is <strong className="text-orange-300">unexpected_flame</strong> (Rule 2: Danger, or Rule 3: Critical with smoke). Leave empty to treat all fire as outside the stove.</p>
           {error && <p role="alert" className="text-sm bg-red-500/10 text-red-300 rounded p-3">{error}</p>}
           <div className="h-[240px] sm:h-[360px] rounded-xl border border-white/10 overflow-hidden">
             {camera.is_active && camera.status !== "disconnected" ? <CameraPreview camera={camera} points={points} onPoint={saving ? undefined : addPoint} /> : <div className="h-full flex items-center justify-center p-6 text-sm text-gray-500">Preview unavailable. You can enter normalized coordinates below or activate the camera.</div>}
@@ -156,8 +244,19 @@ const CameraGrid = () => {
   const { t } = useLanguage();
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [isAdding, setIsAdding] = useState(false);
+  const [sourceMode, setSourceMode] = useState<SourceMode>("phone");
   const [newCamSource, setNewCamSource] = useState("");
   const [newCamName, setNewCamName] = useState("");
+  const [phonePreset, setPhonePreset] = useState<PhonePresetId>("ip_webcam");
+  const [phoneProtocol, setPhoneProtocol] = useState<StreamProtocol>("http");
+  const [phoneIp, setPhoneIp] = useState("");
+  const [phonePort, setPhonePort] = useState("8080");
+  const [phonePath, setPhonePath] = useState("/video");
+  const [phoneUsername, setPhoneUsername] = useState("");
+  const [phonePassword, setPhonePassword] = useState("");
+  const [webcamIndex, setWebcamIndex] = useState("0");
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -202,12 +301,130 @@ const CameraGrid = () => {
     }
   };
 
+  const phoneUrl = buildPhoneUrl({
+    protocol: phoneProtocol,
+    ip: phoneIp,
+    port: phonePort,
+    path: phonePath,
+    username: phoneUsername,
+    password: phonePassword,
+  });
+
+  const resolvedSource = sourceMode === "phone"
+    ? phoneUrl.url
+    : sourceMode === "webcam"
+      ? webcamIndex.trim()
+      : newCamSource.trim();
+
+  const resetAddForm = () => {
+    setNewCamSource("");
+    setNewCamName("");
+    setPhonePreset("ip_webcam");
+    setPhoneProtocol("http");
+    setPhoneIp("");
+    setPhonePort("8080");
+    setPhonePath("/video");
+    setPhoneUsername("");
+    setPhonePassword("");
+    setWebcamIndex("0");
+    setTestResult(null);
+    setError("");
+  };
+
+  const handlePresetChange = (presetId: PhonePresetId) => {
+    setPhonePreset(presetId);
+    setTestResult(null);
+    const preset = PHONE_PRESETS.find((item) => item.id === presetId);
+    if (preset && preset.id !== "custom") {
+      setPhoneProtocol(preset.protocol);
+      setPhonePort(preset.port);
+      setPhonePath(preset.path);
+    }
+  };
+
+  const handlePhoneIpChange = (value: string) => {
+    setTestResult(null);
+    setError("");
+    const trimmed = value.trim();
+    if (trimmed.includes("://")) {
+      try {
+        const parsed = new URL(trimmed);
+        const protocol = parsed.protocol.replace(":", "").toLowerCase();
+        if (protocol === "http" || protocol === "https" || protocol === "rtsp" || protocol === "rtsps") {
+          setPhoneProtocol(protocol);
+          setPhoneIp(parsed.hostname);
+          setPhonePort(parsed.port);
+          setPhonePath(parsed.pathname + parsed.search || "/video");
+          if (parsed.username) setPhoneUsername(decodeURIComponent(parsed.username));
+          if (parsed.password) setPhonePassword(decodeURIComponent(parsed.password));
+          setPhonePreset("custom");
+          return;
+        }
+      } catch {
+        // Keep raw input so validation feedback guides the user.
+      }
+    }
+    const hostPortMatch = /^([a-zA-Z0-9.-]+):(\d{1,5})$/.exec(trimmed);
+    if (hostPortMatch) {
+      setPhoneIp(hostPortMatch[1]);
+      setPhonePort(hostPortMatch[2]);
+      return;
+    }
+    setPhoneIp(value);
+  };
+
+  const handleTestConnection = async () => {
+    if (sourceMode === "phone" && phoneUrl.error) {
+      setTestResult({ ok: false, message: phoneUrl.error });
+      return;
+    }
+    if (!resolvedSource) {
+      setTestResult({ ok: false, message: sourceMode === "phone" ? "Enter your phone's IP address first." : "Enter a camera source first." });
+      return;
+    }
+    setTesting(true);
+    setTestResult(null);
+    setError("");
+    try {
+      const response = await fetch(`${API_URL}/cameras/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: resolvedSource }),
+      });
+      if (!response.ok) throw new Error(await responseError(response));
+      const data = await response.json();
+      setTestResult({
+        ok: true,
+        message: `Connected! Receiving ${data.width}×${data.height} video.`,
+      });
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : "Could not reach camera source.",
+      });
+    } finally {
+      setTesting(false);
+    }
+  };
+
   const handleAddCamera = async () => {
-    if (!newCamSource.trim()) { setError("Enter a camera source."); return; }
+    if (sourceMode === "phone" && phoneUrl.error) {
+      setError(phoneUrl.error);
+      return;
+    }
+    if (!resolvedSource) {
+      setError(sourceMode === "phone" ? "Enter your phone's IP address." : "Enter a camera source.");
+      return;
+    }
+    if (sourceMode === "webcam" && !/^\d+$/.test(resolvedSource)) {
+      setError("Webcam index must be a non-negative number (e.g. 0 or 1).");
+      return;
+    }
+    const defaultName = sourceMode === "phone" ? `Phone Camera ${cameras.length + 1}` : `Camera ${cameras.length + 1}`;
     await mutateCamera(`${API_URL}/cameras`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ source: newCamSource.trim(), name: newCamName.trim() || `Camera ${cameras.length + 1}` }),
-    }, () => { setIsAdding(false); setNewCamSource(""); setNewCamName(""); });
+      body: JSON.stringify({ source: resolvedSource, name: newCamName.trim() || defaultName }),
+    }, () => { setIsAdding(false); resetAddForm(); });
   };
 
   const handleDeleteCamera = async (id: number) => {
@@ -225,9 +442,181 @@ const CameraGrid = () => {
       </div>
       {(error || pollError) && <p role="alert" className="text-xs bg-red-500/10 text-red-300 p-3 rounded mb-3">{error || pollError}</p>}
       {isAdding && <div className="mb-4 p-4 bg-gray-900 border border-white/10 rounded-xl space-y-3">
-        <h3 className="text-sm text-white font-medium">{t.camera.addCamera}</h3>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2"><input type="text" aria-label={t.camera.cameraName} placeholder={t.camera.cameraName} className="bg-black/20 border border-white/10 rounded px-3 py-2 text-white text-xs outline-none focus:border-blue-500" value={newCamName} onChange={(event) => setNewCamName(event.target.value)} disabled={busy} /><input type="text" aria-label={t.camera.cameraSource} placeholder={t.camera.cameraSource} className="bg-black/20 border border-white/10 rounded px-3 py-2 text-white text-xs outline-none focus:border-blue-500" value={newCamSource} onChange={(event) => setNewCamSource(event.target.value)} disabled={busy} /></div>
-        <div className="flex justify-end gap-2"><button type="button" onClick={() => setIsAdding(false)} disabled={busy} className="px-3 py-1 text-gray-400 text-xs">{t.camera.cancel}</button><button type="button" onClick={handleAddCamera} disabled={busy} className="px-3 py-1 bg-green-600 text-white rounded text-xs disabled:opacity-50">{busy ? t.camera.adding : t.settings.save}</button></div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm text-white font-medium">{t.camera.addCamera}</h3>
+          <div className="flex flex-wrap gap-1 bg-black/40 p-1 rounded-lg border border-white/10" role="tablist" aria-label="Camera source type">
+            {(
+              [
+                { id: "phone", label: t.camera.sourceTypePhone },
+                { id: "webcam", label: t.camera.sourceTypeWebcam },
+                { id: "custom", label: t.camera.sourceTypeCustom },
+              ] as { id: SourceMode; label: string }[]
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={sourceMode === tab.id}
+                onClick={() => { setSourceMode(tab.id); setTestResult(null); setError(""); }}
+                disabled={busy || testing}
+                className={`px-2.5 py-1 rounded-md text-xs transition-colors ${sourceMode === tab.id ? "bg-blue-600 text-white" : "text-gray-400 hover:text-white"}`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <input
+          type="text"
+          aria-label={t.camera.cameraName}
+          placeholder={sourceMode === "phone" ? `${t.camera.cameraName} (e.g. Phone Camera)` : t.camera.cameraName}
+          className="w-full bg-black/20 border border-white/10 rounded px-3 py-2 text-white text-xs outline-none focus:border-blue-500"
+          value={newCamName}
+          onChange={(event) => setNewCamName(event.target.value)}
+          disabled={busy || testing}
+        />
+
+        {sourceMode === "phone" && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap gap-1.5" aria-label={t.camera.phonePreset}>
+              {PHONE_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => handlePresetChange(preset.id)}
+                  disabled={busy || testing}
+                  className={`px-2.5 py-1 rounded border text-[11px] transition-colors ${phonePreset === preset.id ? "border-blue-500 bg-blue-500/20 text-blue-200" : "border-white/10 bg-black/20 text-gray-400 hover:text-white"}`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+              {phonePreset === "custom" && (
+                <select
+                  aria-label="Stream protocol"
+                  value={phoneProtocol}
+                  onChange={(event) => { setPhoneProtocol(event.target.value as StreamProtocol); setTestResult(null); }}
+                  disabled={busy || testing}
+                  className="sm:col-span-2 bg-black/40 border border-white/10 rounded px-2 py-2 text-white text-xs outline-none focus:border-blue-500"
+                >
+                  <option value="http">http://</option>
+                  <option value="https">https://</option>
+                  <option value="rtsp">rtsp://</option>
+                  <option value="rtsps">rtsps://</option>
+                </select>
+              )}
+              <input
+                type="text"
+                aria-label={t.camera.phoneIp}
+                placeholder="192.168.1.42 (or paste full URL)"
+                className={`${phonePreset === "custom" ? "sm:col-span-5" : "sm:col-span-6"} bg-black/20 border border-white/10 rounded px-3 py-2 text-white text-xs outline-none focus:border-blue-500 font-mono`}
+                value={phoneIp}
+                onChange={(event) => handlePhoneIpChange(event.target.value)}
+                disabled={busy || testing}
+              />
+              <input
+                type="text"
+                inputMode="numeric"
+                aria-label={t.camera.port}
+                placeholder="Port"
+                className="sm:col-span-2 bg-black/20 border border-white/10 rounded px-3 py-2 text-white text-xs outline-none focus:border-blue-500 font-mono"
+                value={phonePort}
+                onChange={(event) => { setPhonePort(event.target.value.replace(/[^\d]/g, "")); setTestResult(null); }}
+                disabled={busy || testing}
+              />
+              <input
+                type="text"
+                aria-label={t.camera.streamPath}
+                placeholder="/video"
+                className={`${phonePreset === "custom" ? "sm:col-span-3" : "sm:col-span-4"} bg-black/20 border border-white/10 rounded px-3 py-2 text-white text-xs outline-none focus:border-blue-500 font-mono`}
+                value={phonePath}
+                onChange={(event) => { setPhonePath(event.target.value); setTestResult(null); }}
+                disabled={busy || testing}
+              />
+            </div>
+
+            <details className="rounded border border-white/10 bg-black/20 px-3 py-2 text-xs text-gray-300">
+              <summary className="cursor-pointer select-none text-gray-400 hover:text-white">Authentication (optional)</summary>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2">
+                <input
+                  type="text"
+                  aria-label={t.camera.username}
+                  placeholder={t.camera.username}
+                  className="bg-black/30 border border-white/10 rounded px-3 py-1.5 text-white text-xs outline-none focus:border-blue-500"
+                  value={phoneUsername}
+                  onChange={(event) => { setPhoneUsername(event.target.value); setTestResult(null); }}
+                  disabled={busy || testing}
+                />
+                <input
+                  type="password"
+                  aria-label={t.camera.password}
+                  placeholder={t.camera.password}
+                  className="bg-black/30 border border-white/10 rounded px-3 py-1.5 text-white text-xs outline-none focus:border-blue-500"
+                  value={phonePassword}
+                  onChange={(event) => { setPhonePassword(event.target.value); setTestResult(null); }}
+                  disabled={busy || testing}
+                />
+              </div>
+            </details>
+
+            {(phoneUrl.preview || phoneUrl.error) && (
+              <div className={`text-[11px] font-mono rounded px-3 py-2 break-all ${phoneUrl.error ? "bg-red-500/10 text-red-300" : "bg-black/40 border border-white/5 text-gray-300"}`}>
+                {phoneUrl.error ? phoneUrl.error : <><span className="text-gray-500 font-sans mr-1.5">{t.camera.streamPreview}:</span>{phoneUrl.preview}</>}
+              </div>
+            )}
+
+            <p className="text-[11px] text-gray-400 leading-relaxed">{t.camera.phoneTip}</p>
+          </div>
+        )}
+
+        {sourceMode === "webcam" && (
+          <input
+            type="text"
+            inputMode="numeric"
+            aria-label="Webcam index"
+            placeholder="0 (built-in webcam), 1 (USB camera)"
+            className="w-full bg-black/20 border border-white/10 rounded px-3 py-2 text-white text-xs outline-none focus:border-blue-500 font-mono"
+            value={webcamIndex}
+            onChange={(event) => { setWebcamIndex(event.target.value); setTestResult(null); }}
+            disabled={busy || testing}
+          />
+        )}
+
+        {sourceMode === "custom" && (
+          <input
+            type="text"
+            aria-label={t.camera.cameraSource}
+            placeholder={t.camera.cameraSource}
+            className="w-full bg-black/20 border border-white/10 rounded px-3 py-2 text-white text-xs outline-none focus:border-blue-500 font-mono"
+            value={newCamSource}
+            onChange={(event) => { setNewCamSource(event.target.value); setTestResult(null); }}
+            disabled={busy || testing}
+          />
+        )}
+
+        {testResult && (
+          <p role="status" className={`text-xs rounded px-3 py-2 ${testResult.ok ? "bg-green-500/15 text-green-300" : "bg-red-500/10 text-red-300"}`}>
+            {testResult.message}
+          </p>
+        )}
+
+        <div className="flex flex-wrap justify-between items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => void handleTestConnection()}
+            disabled={busy || testing || !resolvedSource || (sourceMode === "phone" && Boolean(phoneUrl.error))}
+            className="px-3 py-1.5 bg-white/10 hover:bg-white/15 text-white rounded text-xs disabled:opacity-40"
+          >
+            {testing ? t.camera.testing : t.camera.testConnection}
+          </button>
+          <div className="flex gap-2">
+            <button type="button" onClick={() => { setIsAdding(false); resetAddForm(); }} disabled={busy || testing} className="px-3 py-1.5 text-gray-400 hover:text-white text-xs">{t.camera.cancel}</button>
+            <button type="button" onClick={() => void handleAddCamera()} disabled={busy || testing} className="px-3 py-1.5 bg-green-600 hover:bg-green-500 text-white rounded text-xs disabled:opacity-50">{busy ? t.camera.adding : t.settings.save}</button>
+          </div>
+        </div>
       </div>}
       {cameras.length === 0 && !pollError && <p className="text-sm text-gray-500 py-10 text-center">No cameras configured. Add a camera to start monitoring.</p>}
       <div className={`grid gap-4 flex-1 overflow-y-auto min-h-0 ${cameras.length <= 1 ? "grid-cols-1" : "grid-cols-1 md:grid-cols-2"}`}>
@@ -235,16 +624,16 @@ const CameraGrid = () => {
           <div className="flex flex-wrap justify-between items-center gap-2 px-3 py-2 border-b border-white/5">
             <span className="text-xs text-white font-medium flex items-center gap-2"><span className={`w-1.5 h-1.5 rounded-full ${!camera.is_active ? "bg-gray-500" : camera.status === "connected" ? "bg-green-500" : camera.status === "connecting" ? "bg-yellow-500" : "bg-red-500"}`} />{camera.name}<span className="text-gray-500">{!camera.is_active ? "Inactive" : camera.status}</span></span>
             <div className="flex gap-1">
-              <button type="button" onClick={() => setEditingCamera(camera)} className="px-2 py-1 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 rounded text-xs">Region{camera.roi?.length ? " •" : ""}</button>
+              <button type="button" onClick={() => setEditingCamera(camera)} className="px-2 py-1 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 rounded text-xs">Stove Zone{camera.roi?.length ? " •" : ""}</button>
               <button type="button" onClick={() => void mutateCamera(`${API_URL}/cameras/${camera.id}/toggle?active=${!camera.is_active}`, { method: "POST" })} disabled={busy} aria-label={`${camera.is_active ? "Deactivate" : "Activate"} ${camera.name}`} className="px-2 py-1 bg-gray-800 rounded text-xs text-gray-300 disabled:opacity-50">{camera.is_active ? "Pause" : "Start"}</button>
               {camera.id !== 1 && <button type="button" onClick={() => handleDeleteCamera(camera.id)} disabled={busy} aria-label={`Delete ${camera.name}`} className="px-2 py-1 bg-red-500/15 text-red-300 rounded text-xs disabled:opacity-50">Delete</button>}
             </div>
           </div>
           <div className="h-[200px] md:h-[250px]">
-            {!camera.is_active ? <div className="h-full flex items-center justify-center text-gray-500 text-xs">Camera is inactive</div> : camera.status === "disconnected" ? <div className="h-full flex flex-col gap-2 items-center justify-center bg-red-950/20 text-red-400 text-xs"><span>Connection lost</span><span className="text-gray-500">Reconnecting…</span></div> : <CameraPreview camera={camera} points={camera.roi || []} />}
+            {!camera.is_active ? <div className="h-full flex items-center justify-center text-gray-500 text-xs">Camera is inactive</div> : camera.status === "disconnected" ? <div className="h-full flex flex-col gap-2 items-center justify-center bg-red-950/20 text-red-400 text-xs px-4 text-center"><span>Connection lost</span>{camera.last_error && <span className="text-[11px] text-red-300/80">{camera.last_error}</span>}<span className="text-gray-500">Reconnecting…</span></div> : <CameraPreview camera={camera} points={camera.roi || []} />}
           </div>
           <div className="px-3 py-2 text-[10px] text-gray-400 border-t border-white/5 flex flex-wrap gap-x-3 gap-y-1 font-mono" title={camera.metrics?.last_frame_at ? `Last frame: ${camera.metrics.last_frame_at}` : "No frame processed yet"}>
-            {camera.metrics ? <><span>{Number.isFinite(camera.metrics.processing_fps) ? camera.metrics.processing_fps.toFixed(1) : "—"} FPS</span><span>{camera.metrics.inference_ms !== null && Number.isFinite(camera.metrics.inference_ms) ? `${camera.metrics.inference_ms.toFixed(1)} ms inference` : "Inference pending"}</span><span>{camera.metrics.frames_processed} frames</span><span>{camera.roi?.length ? "Region enabled" : "Full frame"}</span></> : <span>Metrics unavailable</span>}
+            {camera.metrics ? <><span>{Number.isFinite(camera.metrics.processing_fps) ? camera.metrics.processing_fps.toFixed(1) : "—"} FPS</span><span>{camera.metrics.inference_ms !== null && Number.isFinite(camera.metrics.inference_ms) ? `${camera.metrics.inference_ms.toFixed(1)} ms` : "Inference pending"}</span><span>{camera.metrics.frames_processed} frames</span><span>{camera.roi?.length ? "Stove zone set" : "No stove zone"}</span>{camera.krr && <span className={`uppercase font-semibold ${camera.krr.level === "critical" ? "text-red-400" : camera.krr.level === "danger" ? "text-orange-400" : camera.krr.level === "warning" ? "text-amber-300" : camera.krr.level === "normal" ? "text-emerald-400" : "text-gray-500"}`}>KRR: {camera.krr.level}{camera.krr.core_rule ? ` (${camera.krr.core_rule})` : ""}</span>}<span className="text-gray-500 truncate max-w-[200px]" title={camera.source}>{camera.source}</span></> : <span>Metrics unavailable</span>}
           </div>
         </div>)}
       </div>

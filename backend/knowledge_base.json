@@ -1,0 +1,205 @@
+{
+  "name": "Fire Guard AI - Camera-Only Knowledge Base",
+  "version": "1.0",
+  "mode": "camera_only",
+  "description": "Knowledge-based rules for camera-only fire detection using zone ontology, temporal voting, person proximity, flame growth, flicker verification, and non-monotonic reasoning.",
+  "parameters": {
+    "voting_window": 5,
+    "voting_min_hits": 3,
+    "growth_ratio": 1.3,
+    "flicker_min": 0.01,
+    "person_proximity_margin": 0.15,
+    "person_confidence": 0.4,
+    "no_person_timeout_seconds": 180
+  },
+  "level_order": ["none", "normal", "warning", "danger", "critical"],
+  "zone_ontology": [
+    {
+      "id": "O1",
+      "formal": "∀z [z = Stove → ZoneClass(z, ExpectedFlame)]",
+      "zone": "stove_zone",
+      "zone_class": "expected_flame",
+      "description": "Stove zone drawn by the user is classified as expected-flame."
+    },
+    {
+      "id": "O2",
+      "formal": "∀z [Zone(z) ∧ z ≠ Stove → ZoneClass(z, UnexpectedFlame)]",
+      "zone": "unexpected_zone",
+      "zone_class": "unexpected_flame",
+      "description": "Any area outside the stove zone is classified as unexpected-flame."
+    }
+  ],
+  "evidence_rules": [
+    {
+      "id": "E1",
+      "formal": "∀x ∀z [VotedFireBox(x, z) ∧ Flickering(x) → Fire(x, z)]",
+      "description": "A fire box present in at least 3 of the last 5 sampled frames that flickers is accepted as a confirmed fire fact."
+    }
+  ],
+  "classification_rules": [
+    {
+      "id": "C1",
+      "formal": "∀x [∃z (Fire(x, z) ∧ ZoneClass(z, ExpectedFlame)) → EventType(x, StoveFlame)]",
+      "all": ["fire_stove"],
+      "none": [],
+      "event_type": "stove_flame",
+      "description": "Fire detected inside the stove zone (expected-flame)."
+    },
+    {
+      "id": "C2",
+      "formal": "∀x [∃z (Fire(x, z) ∧ ZoneClass(z, UnexpectedFlame)) → EventType(x, UnexpectedFire)]",
+      "all": ["fire_other"],
+      "none": [],
+      "event_type": "unexpected_fire",
+      "description": "Fire detected outside the stove zone (unexpected-flame)."
+    },
+    {
+      "id": "C3",
+      "formal": "∀x [Smoke(x) → EventType(x, SmokeEvent)]",
+      "all": ["smoke"],
+      "none": [],
+      "event_type": "smoke_event",
+      "description": "Smoke detected by the camera."
+    },
+    {
+      "id": "C6",
+      "formal": "∀x [~Fire(x, Stove) ∧ ~Fire(x, Other) ∧ ~Smoke(x) → EventType(x, NoEvent)]",
+      "all": [],
+      "none": ["fire_stove", "fire_other", "smoke"],
+      "event_type": "no_event",
+      "description": "No confirmed fire or smoke observed by the camera."
+    }
+  ],
+  "flag_rules": [
+    {
+      "id": "R5",
+      "formal": "∀x ∀z [VotedFireBox(x, z) ∧ ~Flickering(x) → PossibleLookalike(x)]",
+      "all": ["voted_fire_any"],
+      "none": ["flickering"],
+      "flag": "possible_lookalike",
+      "description": "Possible lookalike (static box with no flicker, e.g., red lamp or poster)."
+    },
+    {
+      "id": "R6",
+      "formal": "∀x [Fire(x, Stove) ∧ NoPersonLong(x) → UnattendedStoveFlame(x)]",
+      "all": ["fire_stove", "no_person_long"],
+      "none": [],
+      "flag": "unattended_stove_flame",
+      "description": "Stove flame left unattended."
+    },
+    {
+      "id": "R7",
+      "formal": "∀x [(∃z Fire(x, z)) ∧ Growing(x) → SpreadingFire(x)]",
+      "all": ["fire_any", "growing"],
+      "none": [],
+      "flag": "spreading_fire",
+      "description": "Fire bounding box is growing over recent sampled frames."
+    },
+    {
+      "id": "R11",
+      "formal": "∀x [CameraOffline(x) → CameraOfflineNotice(x)]",
+      "all": ["camera_offline"],
+      "none": [],
+      "flag": "camera_offline",
+      "description": "Camera stream offline."
+    }
+  ],
+  "alert_rules": [
+    {
+      "id": "N1",
+      "label": "Rule 1: Normal",
+      "category": "core",
+      "level": "normal",
+      "formal": "∀x [Fire(x, Stove) ∧ PersonNear(x) ∧ ~Growing(x) → Level(x, Normal)]",
+      "plain_english": "If the fire is on the stove, a person is near, and the fire is not growing, then the situation is Normal.",
+      "all": ["fire_stove", "person_near"],
+      "none": ["growing"],
+      "why": "Rule 1 (Normal): Fire is on the stove, a person is near, and the fire is not growing."
+    },
+    {
+      "id": "N2",
+      "label": "Grace Period (Normal)",
+      "category": "supporting",
+      "level": "normal",
+      "formal": "∀x [Fire(x, Stove) ∧ ~PersonNear(x) ∧ ~NoPersonLong(x) ∧ ~Growing(x) → Level(x, Normal)]",
+      "plain_english": "If a steady stove flame is present and the person only just stepped away, keep Normal until timeout.",
+      "all": ["fire_stove"],
+      "none": ["person_near", "no_person_long", "growing"],
+      "why": "Normal: Stove flame is steady and person only recently stepped away."
+    },
+    {
+      "id": "W1",
+      "label": "Exception: Unattended Stove",
+      "category": "exception",
+      "level": "warning",
+      "formal": "∀x [Fire(x, Stove) ∧ NoPersonLong(x) ∧ ~Growing(x) → Level(x, Warning)]",
+      "plain_english": "Default exception: if a stove flame is left unattended beyond the timeout, raise Warning until a person returns.",
+      "all": ["fire_stove", "no_person_long"],
+      "none": ["growing"],
+      "why": "Warning: Stove flame left unattended (withdrawn automatically when a person returns)."
+    },
+    {
+      "id": "D1",
+      "label": "Rule 2: Danger",
+      "category": "core",
+      "level": "danger",
+      "formal": "∀x [∃z (Fire(x, z) ∧ ZoneClass(z, UnexpectedFlame)) → Level(x, Danger)]",
+      "plain_english": "If there is a fire in any place where fire should not be, then it is Danger.",
+      "all": ["fire_other"],
+      "none": [],
+      "why": "Rule 2 (Danger): Fire detected in a place where fire should not be (outside stove zone)."
+    },
+    {
+      "id": "D2",
+      "label": "Exception: Growing Stove Fire",
+      "category": "exception",
+      "level": "danger",
+      "formal": "∀x [Fire(x, Stove) ∧ Growing(x) → Level(x, Danger)]",
+      "plain_english": "Default exception: if the fire on the stove is growing quickly, escalate to Danger.",
+      "all": ["fire_stove", "growing"],
+      "none": [],
+      "why": "Danger: Stove flame is growing quickly."
+    },
+    {
+      "id": "K1",
+      "label": "Rule 3: Critical",
+      "category": "core",
+      "level": "critical",
+      "formal": "∀x [∃z (Fire(x, z) ∧ ZoneClass(z, UnexpectedFlame)) ∧ Smoke(x) → Level(x, Critical)]",
+      "plain_english": "If there is a fire in any place where fire should not be, and the camera sees smoke then it is Critical.",
+      "all": ["fire_other", "smoke"],
+      "none": [],
+      "why": "Rule 3 (Critical): Fire detected outside the stove zone and the camera sees smoke."
+    }
+  ],
+  "action_rules": [
+    {
+      "id": "T1",
+      "level": "normal",
+      "formal": "∀x [Reported(x, Normal) → LogOnly(x)]",
+      "actions": ["log_only"],
+      "description": "Normal events are logged only (no siren, no notification)."
+    },
+    {
+      "id": "T2",
+      "level": "warning",
+      "formal": "∀x [Reported(x, Warning) → SaveSnapshot(x) ∧ SendTelegram(x) ∧ LogEvent(x)]",
+      "actions": ["save_snapshot", "send_notification", "log_event"],
+      "description": "Save snapshot, log event, and send notification without siren."
+    },
+    {
+      "id": "T3",
+      "level": "danger",
+      "formal": "∀x [Reported(x, Danger) → SaveSnapshot(x) ∧ SendTelegram(x) ∧ LogEvent(x) ∧ SoundSiren(x)]",
+      "actions": ["save_snapshot", "send_notification", "log_event", "sound_siren"],
+      "description": "Save snapshot, log event, send notification, and sound local siren."
+    },
+    {
+      "id": "T4",
+      "level": "critical",
+      "formal": "∀x [Reported(x, Critical) → SaveSnapshot(x) ∧ SendTelegram(x) ∧ LogEvent(x) ∧ SoundSiren(x) ∧ RepeatAlert(x)]",
+      "actions": ["save_snapshot", "send_notification", "log_event", "sound_siren", "repeat_until_reply"],
+      "description": "Same as Danger, repeating until the user replies Confirm or False alarm."
+    }
+  ]
+}

@@ -6,6 +6,7 @@ import StatsChart from "@/components/StatsChart";
 import HistoryModal from "@/components/HistoryModal";
 import SettingsModal from "@/components/SettingsModal";
 import ImageAnalysisModal from "@/components/ImageAnalysisModal";
+import KrrModal from "@/components/KrrModal";
 import { useEffect, useState } from "react";
 import { useLanguage } from "@/context/LanguageContext";
 import { API_URL, WS_URL } from "@/config";
@@ -23,6 +24,7 @@ export default function Home() {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isAnalysisOpen, setIsAnalysisOpen] = useState(false);
+  const [isKrrOpen, setIsKrrOpen] = useState(false);
   const [dailyCount, setDailyCount] = useState<number | null>(null);
   const [liveAlert, setLiveAlert] = useState<Alert | null>(null);
 
@@ -120,6 +122,7 @@ export default function Home() {
       <HistoryModal isOpen={isHistoryOpen} onClose={() => setIsHistoryOpen(false)} />
       {isSettingsOpen && <SettingsModal isOpen onClose={() => setIsSettingsOpen(false)} />}
       <ImageAnalysisModal isOpen={isAnalysisOpen} onClose={() => setIsAnalysisOpen(false)} />
+      <KrrModal isOpen={isKrrOpen} onClose={() => setIsKrrOpen(false)} />
       
       {/* Navbar / Header */}
       <header className="mb-8 flex flex-wrap gap-4 items-center justify-between">
@@ -132,6 +135,12 @@ export default function Home() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => setIsKrrOpen(true)}
+            className="px-3 py-2 bg-amber-500/15 hover:bg-amber-500/25 rounded-lg border border-amber-500/30 text-amber-200 text-sm font-medium"
+          >
+            {t.header.krrRules}
+          </button>
           <button
             onClick={() => setIsAnalysisOpen(true)}
             className="px-3 py-2 bg-blue-500/10 hover:bg-blue-500/20 rounded-lg border border-blue-500/20 text-sm font-medium"
@@ -178,7 +187,16 @@ export default function Home() {
         {/* Sidebar / Alerts - Takes 1/3 width */}
         <div className="min-h-[360px] lg:h-full flex flex-col gap-6 overflow-hidden">
           <div className="flex-1 min-h-0 bg-gray-900/50 backdrop-blur-xl border border-white/5 rounded-2xl overflow-hidden">
-            <AlertPanel alerts={alerts} error={error} liveAlert={liveAlert} />
+            <AlertPanel
+              alerts={alerts}
+              error={error}
+              liveAlert={liveAlert}
+              onReply={(eventId, reply) =>
+                setAlerts((prev) =>
+                  prev.map((item) => (item.id === eventId ? { ...item, user_reply: reply } : item))
+                )
+              }
+            />
           </div>
           
           {/* Daily Count Widget */}

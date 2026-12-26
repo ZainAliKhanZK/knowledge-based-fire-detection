@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 import notification
 
 from detection_policy import DetectionSettings, advance_persistence, validate_roi
+from camera_source import mask_source_credentials, open_capture
+from krr_engine import CameraFactTracker, evaluate_facts, load_knowledge_base
 
 # Ensure snapshots directory exists
 SNAPSHOT_DIR = "snapshots"
@@ -29,6 +31,10 @@ class Camera:
         self.detection_settings = None
         self.policy_lock = threading.Lock()
         self.roi = validate_roi(roi or [])
+        self.fact_tracker = CameraFactTracker()
+        self.last_krr_decision = None
+        self.last_logged_level = "none"
+        self.last_person_boxes = []
         self.event_cooldowns = {}
         self.frame_count = 0
         self.frames_processed = 0
@@ -39,6 +45,7 @@ class Camera:
         self.last_inference_error = None
         
         self.status = "connecting"  # connecting, connected, disconnected
+        self.last_error = None
         self.consecutive_failures = 0
         self.cap = None
         self.last_reconnect_attempt = 0
@@ -54,21 +61,18 @@ class Camera:
             self.status = "connecting"
             if self.cap is not None:
                 self.cap.release()
-            
-            # Check if source is integer (webcam index)
-            try:
-                src = int(self.source)
-            except (TypeError, ValueError):
-                src = self.source
-                
-            self.cap = cv2.VideoCapture(src)
-            if self.cap.isOpened():
+
+            self.cap = open_capture(self.source)
+            safe_source = mask_source_credentials(self.source)
+            if self.cap is not None and self.cap.isOpened():
                 self.status = "connected"
+                self.last_error = None
                 self.consecutive_failures = 0
-                print(f"[Camera {self.id}] Successfully connected to: {self.source}")
+                print(f"[Camera {self.id}] Successfully connected to: {safe_source}")
             else:
                 self.status = "disconnected"
-                print(f"[Camera {self.id}] Failed to connect to: {self.source}")
+                self.last_error = "Could not open stream. Verify IP, port, path, and Wi-Fi connection."
+                print(f"[Camera {self.id}] Failed to connect to: {safe_source}")
 
     def trigger_reconnect(self):
         """Attempts to reconnect if currently disconnected and cooldown has passed."""
@@ -99,6 +103,7 @@ class Camera:
                 self.consecutive_failures += 1
                 if self.consecutive_failures >= 5:
                     self.status = "disconnected"
+                    self.last_error = "Lost video stream after 5 failed frame reads."
                     print(f"[Camera {self.id}] Lost connection (5 consecutive failures)")
                 return False, None
 
@@ -194,6 +199,8 @@ class CameraManager:
                 return False
             cam.roi = roi
             cam.detection_persistence.clear()
+            if hasattr(cam, "fact_tracker"):
+                cam.fact_tracker.reset()
         return True
 
     def shutdown(self):
@@ -252,25 +259,129 @@ class CameraManager:
         except Exception:
             return DetectionSettings()
 
+    def _draw_krr_overlay(self, frame, cam, decision):
+        """Draw stove zone polygon, detected person boxes, and KRR decision banner."""
+        height, width = frame.shape[:2]
+        if cam.roi:
+            pts = [(int(x * width), int(y * height)) for x, y in cam.roi]
+            import numpy as np
+            cv2.polylines(frame, [np.array(pts, dtype=np.int32)], True, (0, 215, 255), 2)
+            label_pos = (pts[0][0], max(18, pts[0][1] - 6))
+            cv2.putText(frame, "Stove Zone (expected)", label_pos, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 215, 255), 1, cv2.LINE_AA)
+
+        for box in getattr(cam, "last_person_boxes", []):
+            x1, y1, x2, y2 = (int(v) for v in box)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (80, 220, 120), 2)
+            cv2.putText(frame, "Person", (x1, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (80, 220, 120), 1, cv2.LINE_AA)
+
+        if decision:
+            level = decision.get("level", "none").upper()
+            colors = {
+                "CRITICAL": (0, 0, 255),
+                "DANGER": (0, 90, 255),
+                "WARNING": (0, 200, 255),
+                "NORMAL": (80, 200, 100),
+                "NONE": (180, 180, 180),
+            }
+            color = colors.get(level, (180, 180, 180))
+            core_rule = decision.get("core_rule")
+            banner = f"KRR: {level}" + (f" ({core_rule})" if core_rule else "")
+            cv2.rectangle(frame, (8, 8), (min(width - 8, 430), 36), (15, 15, 15), -1)
+            cv2.putText(frame, banner, (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
+
     def _process_camera_frame(self, cam, frame):
         settings = self._get_detection_settings()
-        confidence = settings.inference_confidence(self.detector.model_info()["classes"])
+        model_info = self.detector.model_info()
+        confidence = settings.inference_confidence(model_info["classes"])
         started = time.perf_counter()
         try:
             annotated_frame, detections = self.detector.process_frame(
                 frame, confidence=confidence, iou=settings.iou,
             )
+            # Run COCO person detection when fire/smoke is seen or every 3rd sampled frame.
+            has_fire_or_smoke = any(
+                str(det.get("class", "")).strip().lower() in ("fire", "smoke") for det in detections
+            )
+            if hasattr(self.detector, "detect_persons") and (has_fire_or_smoke or cam.frames_processed % 3 == 0):
+                kb_params = load_knowledge_base().get("parameters", {})
+                person_conf = float(kb_params.get("person_confidence", 0.4))
+                cam.last_person_boxes = self.detector.detect_persons(frame, confidence=person_conf)
         finally:
             cam.inference_ms = round((time.perf_counter() - started) * 1000, 2)
         cam.last_inference_error = None
-        cam.last_annotated_frame = annotated_frame
         cam.frames_processed += 1
         cam.last_frame_at = datetime.now(timezone.utc).isoformat()
         cam.processed_frame_times.append(time.perf_counter())
         if len(cam.processed_frame_times) > 1:
             elapsed = cam.processed_frame_times[-1] - cam.processed_frame_times[0]
             cam.processing_fps = round((len(cam.processed_frame_times) - 1) / elapsed, 2) if elapsed > 0 else 0.0
-        self._process_detections(cam, detections, annotated_frame, settings=settings)
+
+        decision = None
+        if hasattr(cam, "fact_tracker"):
+            decision = self._evaluate_krr(cam, detections, annotated_frame, settings, model_info)
+            self._draw_krr_overlay(annotated_frame, cam, decision)
+        cam.last_annotated_frame = annotated_frame
+
+        if decision is None:
+            self._process_detections(cam, detections, annotated_frame, settings=settings)
+
+    def _evaluate_krr(self, cam, detections, annotated_frame, settings, model_info):
+        fire_dets = []
+        smoke_dets = []
+        for det in detections:
+            cls_name = str(det.get("class", "")).strip().lower()
+            conf = float(det.get("confidence", 0.0))
+            if conf < settings.threshold_for(cls_name):
+                continue
+            if cls_name == "fire":
+                fire_dets.append({**det, "class": "fire", "confidence": conf})
+            elif cls_name == "smoke":
+                smoke_dets.append({**det, "class": "smoke", "confidence": conf})
+
+        with cam.policy_lock:
+            facts = cam.fact_tracker.update(
+                fire_detections=fire_dets,
+                smoke_detections=smoke_dets,
+                person_boxes=getattr(cam, "last_person_boxes", []),
+                frame_shape=annotated_frame.shape,
+                roi=cam.roi,
+                smoke_supported=bool(model_info.get("smoke_supported", False)),
+            )
+            decision = evaluate_facts(facts, load_knowledge_base())
+            cam.fact_tracker.last_decision = decision
+            cam.last_krr_decision = decision
+
+            level = decision["level"]
+            prev_level = getattr(cam, "last_logged_level", "none")
+            cam.last_logged_level = level
+            if level != "none":
+                current_time = time.monotonic()
+                cooldown_key = f"krr:{level}"
+                last_time = cam.event_cooldowns.get(cooldown_key)
+                level_changed = level != prev_level
+                cooldown_elapsed = last_time is None or (current_time - last_time) >= settings.cooldown_seconds
+                # Log Normal on transition only (quiet, no spam); alert levels obey cooldown or escalation.
+                should_record = (level_changed or (level != "normal" and cooldown_elapsed))
+                if should_record:
+                    if fire_dets:
+                        best_det = max(fire_dets, key=lambda d: d["confidence"])
+                    elif smoke_dets:
+                        best_det = max(smoke_dets, key=lambda d: d["confidence"])
+                    else:
+                        best_det = {"class": "fire", "confidence": 0.0}
+                    self._save_event(
+                        cam,
+                        best_det["class"],
+                        best_det["confidence"],
+                        annotated_frame,
+                        alert_level=level,
+                        zone=decision.get("zone"),
+                        rules_fired=decision.get("rules_fired"),
+                        reason=decision.get("reason"),
+                        facts=decision.get("facts"),
+                    )
+                    cam.event_cooldowns[cooldown_key] = current_time
+        return decision
 
     def _process_detections(self, cam, detections, annotated_frame, settings=None):
         settings = settings or self._get_detection_settings()
@@ -290,7 +401,19 @@ class CameraManager:
                     self._save_event(cam, cls_name, detection["confidence"], annotated_frame)
                     cam.event_cooldowns[cls_name] = current_time
 
-    def _save_event(self, cam, cls_name, conf, frame):
+    def _save_event(
+        self,
+        cam,
+        cls_name,
+        conf,
+        frame,
+        *,
+        alert_level=None,
+        zone=None,
+        rules_fired=None,
+        reason=None,
+        facts=None,
+    ):
         # Save Snapshot
         timestamp_str = time.strftime("%Y%m%d_%H%M%S")
         safe_class = re.sub(r"[^a-z0-9_-]", "_", cls_name.lower())
@@ -304,10 +427,19 @@ class CameraManager:
         snapshot_url = f"/snapshots/{filename}"
         import database
         event_id, timestamp = database.add_event(
-            cls_name, conf, snapshot_url, camera_id=cam.id, camera_name=cam.name,
+            cls_name,
+            conf,
+            snapshot_url,
+            camera_id=cam.id,
+            camera_name=cam.name,
+            alert_level=alert_level,
+            zone=zone,
+            rules_fired=rules_fired,
+            reason=reason,
+            facts=facts,
         )
         
-        print(f"[Cam {cam.id}] Detected {cls_name} ({conf:.2f})")
+        print(f"[Cam {cam.id}] [{(alert_level or cls_name).upper()}] {reason or f'Detected {cls_name} ({conf:.2f})'}")
         
         # Trigger WebSocket callback if registered
         if self.alert_callback:
@@ -319,11 +451,28 @@ class CameraManager:
                     "confidence": conf,
                     "snapshot": snapshot_url,
                     "camera_id": cam.id,
-                    "camera_name": cam.name
+                    "camera_name": cam.name,
+                    "alert_level": alert_level,
+                    "zone": zone,
+                    "rules_fired": rules_fired or [],
+                    "reason": reason,
+                    "facts": facts or {},
+                    "user_reply": None,
                 })
             except Exception as e:
                 print(f"Error in alert callback: {e}")
         
-        # Notifications
-        threading.Thread(target=notification.trigger_notifications, 
-                       args=(cls_name, conf, filepath), daemon=True).start()
+        # Notifications (skipped automatically for Normal level)
+        if (alert_level or "").lower() != "normal":
+            threading.Thread(
+                target=notification.trigger_notifications,
+                args=(cls_name, conf, filepath),
+                kwargs={
+                    "alert_level": alert_level,
+                    "zone": zone,
+                    "reason": reason,
+                    "rules_fired": rules_fired,
+                    "event_id": event_id,
+                },
+                daemon=True,
+            ).start()

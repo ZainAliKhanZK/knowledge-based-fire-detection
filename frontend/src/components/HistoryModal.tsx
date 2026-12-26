@@ -12,6 +12,11 @@ interface HistoryEvent {
   snapshot_path: string | null;
   camera_id: number | null;
   camera_name: string | null;
+  alert_level?: string | null;
+  zone?: string | null;
+  rules_fired?: string[];
+  reason?: string | null;
+  user_reply?: string | null;
 }
 
 interface Camera {
@@ -248,18 +253,27 @@ const HistoryModal = ({ isOpen, onClose }: HistoryModalProps) => {
                   <table className="w-full text-left text-sm text-gray-400">
                     <caption className="sr-only">Matching detection events</caption>
                     <thead className="bg-white/5 text-xs font-semibold uppercase text-gray-300">
-                      <tr><th scope="col" className="px-3 py-3">{t.history.time}</th><th scope="col" className="px-3 py-3">Camera</th><th scope="col" className="px-3 py-3">{t.history.type}</th><th scope="col" className="px-3 py-3">{t.history.confidence}</th><th scope="col" className="px-3 py-3 text-right">{t.history.action}</th></tr>
+                      <tr><th scope="col" className="px-3 py-3">{t.history.time}</th><th scope="col" className="px-3 py-3">Camera</th><th scope="col" className="px-3 py-3">Level</th><th scope="col" className="px-3 py-3">Reason / Rules</th><th scope="col" className="px-3 py-3">{t.history.confidence}</th><th scope="col" className="px-3 py-3">Reply</th><th scope="col" className="px-3 py-3 text-right">{t.history.action}</th></tr>
                     </thead>
                     <tbody className="divide-y divide-white/5">
-                      {events.map(event => (
+                      {events.map(event => {
+                        const lvl = (event.alert_level || event.type || "unknown").toLowerCase();
+                        const lvlClass = lvl === "critical" ? "border-red-500/30 bg-red-500/15 text-red-300" : lvl === "danger" ? "border-orange-500/30 bg-orange-500/15 text-orange-300" : lvl === "warning" ? "border-amber-500/30 bg-amber-500/15 text-amber-300" : lvl === "normal" ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300" : "border-white/10 bg-white/5 text-gray-300";
+                        return (
                         <tr key={event.id} className={selectedEvent?.id === event.id ? 'bg-blue-500/10' : 'hover:bg-white/5'}>
                           <td className="whitespace-nowrap px-3 py-3 font-mono text-xs text-white/80">{event.timestamp}</td>
                           <td className="px-3 py-3">{event.camera_name || (event.camera_id !== null ? `Camera #${event.camera_id}` : 'Unknown camera')}</td>
-                          <td className="px-3 py-3"><span className={`rounded border px-2 py-1 text-xs font-medium ${event.type === 'fire' ? 'border-red-500/20 bg-red-500/10 text-red-400' : 'border-orange-500/20 bg-orange-500/10 text-orange-400'}`}>{event.type.toUpperCase()}</span></td>
+                          <td className="px-3 py-3"><span className={`rounded border px-2 py-1 text-xs font-medium uppercase ${lvlClass}`}>{lvl}</span></td>
+                          <td className="px-3 py-3 text-xs text-gray-300 max-w-xs">
+                            <div>{event.reason || event.type.toUpperCase()}</div>
+                            {event.rules_fired && event.rules_fired.length > 0 && <div className="font-mono text-[10px] text-gray-500 mt-0.5">{event.rules_fired.join(", ")}</div>}
+                          </td>
                           <td className="px-3 py-3 text-white">{(event.confidence * 100).toFixed(1)}%</td>
+                          <td className="px-3 py-3 text-xs">{event.user_reply ? (event.user_reply === "confirm" ? <span className="text-emerald-300">Confirmed</span> : <span className="text-gray-400">False alarm</span>) : "—"}</td>
                           <td className="px-3 py-3 text-right">{event.snapshot_path ? <button onClick={() => setSelectedEvent(event)} aria-label={`View snapshot for ${event.camera_name || 'camera'}, ${event.timestamp}`} aria-pressed={selectedEvent?.id === event.id} className="whitespace-nowrap rounded px-2 py-1 text-xs text-blue-400 hover:bg-blue-500/10 hover:text-blue-300">{t.history.viewSnapshot}</button> : <span className="text-xs text-gray-600">No snapshot</span>}</td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 )}

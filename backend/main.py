@@ -12,7 +12,9 @@ from PIL.Image import open as pillow_open
 # Capture Pillow's public decoder before model imports can replace Image.open.
 from detection import FireDetector
 from camera_manager import CameraManager
+from camera_source import mask_source_credentials, probe_camera_source, validate_camera_source
 from detection_policy import validate_detection_setting, validate_roi
+from krr_engine import load_knowledge_base, load_prolog_text, simulate_facts
 import database
 import os
 import cv2
@@ -138,6 +140,9 @@ class CameraModel(BaseModel):
     source: str
     name: str
 
+class CameraTestModel(BaseModel):
+    source: str
+
 @app.get("/cameras")
 def get_cameras():
     """Get list of cameras with real-time status details."""
@@ -146,10 +151,12 @@ def get_cameras():
         cameras.append({
             "id": id, 
             "name": cam.name, 
-            "source": str(cam.source),
+            "source": mask_source_credentials(str(cam.source)),
             "is_active": cam.is_active,
             "status": cam.status,
+            "last_error": getattr(cam, "last_error", None),
             "roi": getattr(cam, "roi", []),
+            "krr": getattr(cam, "last_krr_decision", None),
             "metrics": {
                 "frames_processed": getattr(cam, "frames_processed", 0),
                 "inference_ms": getattr(cam, "inference_ms", None),
@@ -159,11 +166,28 @@ def get_cameras():
         })
     return {"cameras": cameras}
 
+@app.post("/cameras/test")
+async def test_camera(payload: CameraTestModel):
+    """Test connecting to a camera source or phone IP camera stream before saving."""
+    try:
+        source = validate_camera_source(payload.source, allow_file_paths=True)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    try:
+        return await run_in_threadpool(probe_camera_source, source)
+    except RuntimeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
 @app.post("/cameras")
 def add_new_camera(cam: CameraModel):
     """Add a new camera."""
-    new_id = camera_manager.add_camera(cam.source, cam.name)
-    return {"status": "ok", "id": new_id, "message": "Camera added"}
+    try:
+        source = validate_camera_source(cam.source, allow_file_paths=True)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    name = cam.name.strip() or "Camera"
+    new_id = camera_manager.add_camera(source, name)
+    return {"status": "ok", "id": new_id, "source": mask_source_credentials(source), "message": "Camera added"}
 
 @app.delete("/cameras/{camera_id}")
 def delete_camera(camera_id: int):
@@ -197,6 +221,64 @@ def update_camera_roi(camera_id: int, roi: CameraROIModel):
 def get_model():
     return detector.model_info()
 
+
+class KrrSimulationModel(BaseModel):
+    fire_stove: bool = False
+    fire_other: bool = False
+    smoke: bool = False
+    person_near: bool = False
+    growing: bool = False
+    flickering: bool = True
+    no_person_long: bool = False
+
+
+class EventReplyModel(BaseModel):
+    reply: str
+
+
+@app.get("/krr/rules")
+def get_krr_rules():
+    """Return the camera-only knowledge base (JSON rules + SWI-Prolog text)."""
+    return {
+        "knowledge_base": load_knowledge_base(force_reload=True),
+        "prolog": load_prolog_text(),
+    }
+
+
+@app.post("/krr/simulate")
+def simulate_krr(payload: KrrSimulationModel):
+    """Evaluate camera fact toggles through the live KRR rule engine."""
+    return simulate_facts(payload.model_dump(), load_knowledge_base())
+
+
+@app.get("/krr/status")
+def get_krr_status():
+    """Return live 3-valued facts and latest reasoning decision per camera."""
+    cameras = []
+    for cam_id, cam in list(camera_manager.cameras.items()):
+        tracker = getattr(cam, "fact_tracker", None)
+        cameras.append({
+            "id": cam_id,
+            "name": cam.name,
+            "status": cam.status,
+            "has_stove_zone": bool(getattr(cam, "roi", [])),
+            "facts": getattr(tracker, "last_facts", {}) if tracker else {},
+            "decision": getattr(cam, "last_krr_decision", None),
+        })
+    return {"cameras": cameras}
+
+
+@app.post("/events/{event_id}/reply")
+def reply_to_event(event_id: int, payload: EventReplyModel):
+    """Persist user Confirm or False Alarm feedback for an event (report FR9)."""
+    try:
+        updated = database.set_event_reply(event_id, payload.reply)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if not updated:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return {"status": "ok", "id": event_id, "user_reply": payload.reply}
+
 @app.get("/alerts")
 def get_alerts():
     # Fetch recent events from database
@@ -213,6 +295,12 @@ def get_alerts():
             "snapshot": event["snapshot_path"],
             "camera_id": event["camera_id"],
             "camera_name": event["camera_name"],
+            "alert_level": event.get("alert_level"),
+            "zone": event.get("zone"),
+            "rules_fired": event.get("rules_fired", []),
+            "reason": event.get("reason"),
+            "facts": event.get("facts", {}),
+            "user_reply": event.get("user_reply"),
         })
         
     return {"alerts": formatted_alerts}
@@ -263,7 +351,10 @@ def csv_safe(value):
     return value
 
 def history_csv(filters):
-    columns = ["id", "timestamp", "type", "confidence", "camera_id", "camera_name", "snapshot_path"]
+    columns = [
+        "id", "timestamp", "type", "alert_level", "zone", "confidence",
+        "camera_id", "camera_name", "rules_fired", "reason", "user_reply", "snapshot_path",
+    ]
     buffer = StringIO(newline="")
     writer = csv.writer(buffer)
     writer.writerow(columns)
@@ -271,7 +362,13 @@ def history_csv(filters):
     buffer.seek(0)
     buffer.truncate(0)
     for event in database.iter_events(**filters):
-        writer.writerow([csv_safe(event[column]) for column in columns])
+        row = []
+        for column in columns:
+            val = event.get(column)
+            if isinstance(val, (list, dict)):
+                val = ", ".join(val) if isinstance(val, list) else str(val)
+            row.append(csv_safe(val))
+        writer.writerow(row)
         yield buffer.getvalue()
         buffer.seek(0)
         buffer.truncate(0)

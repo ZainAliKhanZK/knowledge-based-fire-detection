@@ -1,8 +1,11 @@
+import csv
 import sqlite3
 import json
 from datetime import datetime
+from pathlib import Path
 
 DB_NAME = "fire_guard.db"
+KRR_CSV_LOG = "krr_events.csv"
 
 def init_db():
     """Initialize the database and create tables if they don't exist."""
@@ -21,7 +24,13 @@ def init_db():
         confidence REAL NOT NULL,
         snapshot_path TEXT,
         camera_id INTEGER,
-        camera_name TEXT
+        camera_name TEXT,
+        alert_level TEXT,
+        zone TEXT,
+        rules_fired TEXT,
+        reason TEXT,
+        facts TEXT,
+        user_reply TEXT
     )
     ''')
 
@@ -47,7 +56,16 @@ def init_db():
     
     # Existing installations keep their data while gaining the new columns.
     event_columns = {row[1] for row in cursor.execute('PRAGMA table_info(events)')}
-    for column, declaration in (("camera_id", "INTEGER"), ("camera_name", "TEXT")):
+    for column, declaration in (
+        ("camera_id", "INTEGER"),
+        ("camera_name", "TEXT"),
+        ("alert_level", "TEXT"),
+        ("zone", "TEXT"),
+        ("rules_fired", "TEXT"),
+        ("reason", "TEXT"),
+        ("facts", "TEXT"),
+        ("user_reply", "TEXT"),
+    ):
         if column not in event_columns:
             cursor.execute(f'ALTER TABLE events ADD COLUMN {column} {declaration}')
     camera_columns = {row[1] for row in cursor.execute('PRAGMA table_info(cameras)')}
@@ -92,21 +110,93 @@ def init_db():
     conn.close()
     print(f"Database {DB_NAME} initialized.")
 
-def add_event(type, confidence, snapshot_path=None, camera_id=None, camera_name=None):
-    """Add a new event to the database."""
+def append_krr_csv_log(event):
+    """Append each KRR decision to a CSV audit log (report Section 5.8)."""
+    csv_path = Path(KRR_CSV_LOG)
+    write_header = not csv_path.exists()
+    fieldnames = ["id", "timestamp", "camera_name", "type", "alert_level", "zone", "rules_fired", "reason", "facts", "user_reply"]
+    with csv_path.open("a", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        if write_header:
+            writer.writeheader()
+        writer.writerow({
+            "id": event.get("id", ""),
+            "timestamp": event.get("timestamp", ""),
+            "camera_name": event.get("camera_name", ""),
+            "type": event.get("type", ""),
+            "alert_level": event.get("alert_level", ""),
+            "zone": event.get("zone", ""),
+            "rules_fired": json.dumps(event.get("rules_fired") or []),
+            "reason": event.get("reason", ""),
+            "facts": json.dumps(event.get("facts") or {}),
+            "user_reply": event.get("user_reply") or "",
+        })
+
+
+def add_event(
+    type,
+    confidence,
+    snapshot_path=None,
+    camera_id=None,
+    camera_name=None,
+    alert_level=None,
+    zone=None,
+    rules_fired=None,
+    reason=None,
+    facts=None,
+    user_reply=None,
+):
+    """Add a new event (with optional KRR reasoning metadata) to the database."""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    rules_json = json.dumps(rules_fired) if rules_fired is not None else None
+    facts_json = json.dumps(facts) if facts is not None else None
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
-    
+
     cursor.execute('''
-    INSERT INTO events (timestamp, type, confidence, snapshot_path, camera_id, camera_name)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ''', (timestamp, str(type).strip().lower(), confidence, snapshot_path, camera_id, camera_name))
-    
+    INSERT INTO events (
+        timestamp, type, confidence, snapshot_path, camera_id, camera_name,
+        alert_level, zone, rules_fired, reason, facts, user_reply
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (
+        timestamp, str(type).strip().lower(), confidence, snapshot_path,
+        camera_id, camera_name, alert_level, zone, rules_json, reason, facts_json, user_reply,
+    ))
+
     conn.commit()
     event_id = cursor.lastrowid
     conn.close()
+    try:
+        if alert_level:
+            append_krr_csv_log({
+                "id": event_id,
+                "timestamp": timestamp,
+                "camera_name": camera_name,
+                "type": str(type).strip().lower(),
+                "alert_level": alert_level,
+                "zone": zone,
+                "rules_fired": rules_fired,
+                "reason": reason,
+                "facts": facts,
+                "user_reply": user_reply,
+            })
+    except OSError:
+        pass
     return event_id, timestamp
+
+
+def set_event_reply(event_id, reply):
+    """Persist user Confirm / False Alarm feedback on a logged event."""
+    if reply not in ("confirm", "false_alarm"):
+        raise ValueError("reply must be 'confirm' or 'false_alarm'")
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        cursor = conn.execute('UPDATE events SET user_reply = ? WHERE id = ?', (reply, event_id))
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
 
 def get_recent_events(limit=50):
     """Get the most recent events."""
@@ -145,6 +235,22 @@ def get_daily_stats(days=7):
 def _event_dict(row):
     event = dict(row)
     event["type"] = str(event["type"]).strip().lower()
+    raw_rules = event.get("rules_fired")
+    if isinstance(raw_rules, str) and raw_rules:
+        try:
+            event["rules_fired"] = json.loads(raw_rules)
+        except (TypeError, ValueError):
+            event["rules_fired"] = []
+    elif not raw_rules:
+        event["rules_fired"] = []
+    raw_facts = event.get("facts")
+    if isinstance(raw_facts, str) and raw_facts:
+        try:
+            event["facts"] = json.loads(raw_facts)
+        except (TypeError, ValueError):
+            event["facts"] = {}
+    elif not raw_facts:
+        event["facts"] = {}
     return event
 
 

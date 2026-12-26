@@ -285,7 +285,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         with patch("detection.YOLO", return_value=Model()):
             detector = FireDetector()
-        self.assertEqual(detector.model_info(), {"classes": ["fire", "smoke"], "smoke_supported": True, "model_name": "best.pt"})
+        info = detector.model_info()
+        self.assertEqual(info["classes"], ["fire", "smoke"])
+        self.assertTrue(info["smoke_supported"])
+        self.assertEqual(info["model_name"], "best.pt")
         outputs = []
         threads = [threading.Thread(target=lambda: outputs.append(detector.process_frame(frame, confidence=0.1, iou=0.45))) for _ in range(3)]
         for thread in threads:
